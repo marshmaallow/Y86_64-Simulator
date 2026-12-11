@@ -1,5 +1,6 @@
 import sys
 import json
+import operator
 import struct
 
 # --- 常量定义 ---
@@ -11,6 +12,42 @@ R8, R9, R10, R11, R12, R13, R14, RNONE = 8, 9, 10, 11, 12, 13, 14, 15
 I_HALT, I_NOP, I_RRMOVQ, I_IRMOVQ = 0, 1, 2, 3
 I_RMMOVQ, I_MRMOVQ, I_ALU, I_JMP = 4, 5, 6, 7
 I_CALL, I_RET, I_PUSHQ, I_POPQ = 8, 9, 10, 11
+
+# 先用 icode 选行，再用阶段编号选列。每列独立编码，0 表示无额外操作。
+FETCH, DECODE, EXECUTE, MEMORY, WRITE_BACK, PC_UPDATE = range(6)
+SKIP = 0
+
+# 取指：寄存器字节中的有效字段、8 字节常数可以用 | 组合。
+F_RA, F_RB, F_CONST, F_HALT = 1, 2, 4, 8
+# 译码：名称的两部分分别表示 A、B 两路从哪里读，NONE 表示不用。
+D_RA_NONE, D_RA_RB, D_NONE_RB, D_NONE_SP, D_RA_SP, D_SP_SP = range(1, 7)
+# 执行：根据指令传值、计算有效地址或新栈顶、进行运算、检查条件。
+E_CMOV, E_CONST, E_ADDR, E_ALU, E_BRANCH, E_SP_DOWN, E_SP_UP = range(1, 8)
+# 访存：以新算出的 valE 或旧栈顶 valA 为地址，读写 8 字节。
+M_STORE_A, M_STORE_PC, M_LOAD_E, M_LOAD_A = range(1, 5)
+# 写回：ALU 结果写 rB 或 %rsp，内存读数写 rA，popq 要同时写两路。
+W_RB, W_COND_RB, W_SP, W_MEM_RA = 1, 2, 4, 8
+P_NEXT, P_BRANCH, P_CALL, P_RETURN = range(1, 5)
+
+STAGE_CONTROL_TABLE = (
+    # Fetch            Decode      Execute    Memory       Write back     PC update   # icode
+    (F_HALT,           SKIP,       SKIP,      SKIP,        SKIP,          SKIP),      # 0 halt
+    (SKIP,             SKIP,       SKIP,      SKIP,        SKIP,          P_NEXT),    # 1 nop
+    (F_RA|F_RB,        D_RA_NONE,  E_CMOV,    SKIP,        W_COND_RB,     P_NEXT),    # 2 rrmovq/cmovXX
+    (F_RB|F_CONST,     SKIP,       E_CONST,   SKIP,        W_RB,          P_NEXT),    # 3 irmovq
+    (F_RA|F_RB|F_CONST,D_RA_RB,    E_ADDR,    M_STORE_A,   SKIP,          P_NEXT),    # 4 rmmovq
+    (F_RA|F_RB|F_CONST,D_NONE_RB,  E_ADDR,    M_LOAD_E,    W_MEM_RA,      P_NEXT),    # 5 mrmovq
+    (F_RA|F_RB,        D_RA_RB,    E_ALU,     SKIP,        W_RB,          P_NEXT),    # 6 OPq
+    (F_CONST,          SKIP,       E_BRANCH,  SKIP,        SKIP,          P_BRANCH),  # 7 jXX
+    (F_CONST,          D_NONE_SP,  E_SP_DOWN, M_STORE_PC,  W_SP,          P_CALL),    # 8 call
+    (SKIP,             D_SP_SP,    E_SP_UP,   M_LOAD_A,    W_SP,          P_RETURN),  # 9 ret
+    (F_RA,             D_RA_SP,    E_SP_DOWN, M_STORE_A,   W_SP,          P_NEXT),    # A pushq
+    (F_RA,             D_SP_SP,    E_SP_UP,   M_LOAD_A,    W_SP|W_MEM_RA, P_NEXT),    # B popq
+)
+
+ALU_FUNCTIONS = (operator.add, operator.sub, operator.and_, operator.xor)
+MAX_IFUN = {I_RRMOVQ: 6, I_JMP: 6, I_ALU: 3}
+
 
 class Y86Simulator:
     def __init__(self, mem_size=8192):
@@ -103,33 +140,32 @@ class Y86Simulator:
         self.icode = byte0 >> 4
         self.ifun = byte0 & 0x0F
         
-        if self.icode > I_POPQ:
+        if self.icode >= len(STAGE_CONTROL_TABLE):
             self.STAT = INS
             return
-        max_ifun = {I_RRMOVQ: 6, I_JMP: 6, I_ALU: 3}.get(self.icode, 0)
-        if self.ifun > max_ifun:
+        if self.ifun > MAX_IFUN.get(self.icode, 0):
             self.STAT = INS
             return
-        if self.icode == I_HALT:
+        action = STAGE_CONTROL_TABLE[self.icode][FETCH]
+        if action == F_HALT:
             self.STAT = HLT
             return
 
         addr = self.PC + 1
         self.rA = self.rB = RNONE
         self.valC = 0
-        if self.icode in (I_RRMOVQ, I_IRMOVQ, I_RMMOVQ, I_MRMOVQ, I_ALU, I_PUSHQ, I_POPQ):
+        if action & (F_RA | F_RB):
             regs = self.read_mem(addr, 1)
             if self.STAT != AOK:
                 return
             self.rA, self.rB = regs >> 4, regs & 0xF
-            # 没有使用的寄存器字段必须编码成 0xF。
-            need_rA = self.icode != I_IRMOVQ
-            need_rB = self.icode not in (I_PUSHQ, I_POPQ)
+            need_rA = bool(action & F_RA)
+            need_rB = bool(action & F_RB)
             if (self.rA != RNONE) != need_rA or (self.rB != RNONE) != need_rB:
                 self.STAT = INS
                 return
             addr += 1
-        if self.icode in (I_IRMOVQ, I_RMMOVQ, I_MRMOVQ, I_JMP, I_CALL):
+        if action & F_CONST:
             self.valC = self.read_mem(addr, 8)
             if self.STAT != AOK:
                 return
@@ -138,92 +174,87 @@ class Y86Simulator:
 
     def decode(self):
         """按指令选出两个源寄存器，保存写回前的操作数。"""
-        srcA = RNONE
-        srcB = RNONE
-        
-        if self.icode in (I_RRMOVQ, I_RMMOVQ, I_ALU, I_PUSHQ):
-            srcA = self.rA
-        elif self.icode in (I_POPQ, I_RET):
-            srcA = RSP
-        if self.icode in (I_RMMOVQ, I_MRMOVQ, I_ALU):
-            srcB = self.rB
-        elif self.icode in (I_PUSHQ, I_POPQ, I_CALL, I_RET):
-            srcB = RSP
+        action = STAGE_CONTROL_TABLE[self.icode][DECODE]
+        if action == SKIP:
+            srcA, srcB = RNONE, RNONE
+        elif action == D_RA_NONE:
+            srcA, srcB = self.rA, RNONE
+        elif action == D_RA_RB:
+            srcA, srcB = self.rA, self.rB
+        elif action == D_NONE_RB:
+            srcA, srcB = RNONE, self.rB
+        elif action == D_NONE_SP:
+            srcA, srcB = RNONE, RSP
+        elif action == D_RA_SP:
+            srcA, srcB = self.rA, RSP
+        elif action == D_SP_SP:
+            srcA, srcB = RSP, RSP
+        # else:
+        #     raise ValueError(f"未知的译码动作：{action}")
+
         self.valA = self.REG[srcA]
         self.valB = self.REG[srcB]
 
     def execute(self):
         """计算运算结果、有效地址或新栈顶。只有 OPq 更新条件码。"""
-        self.valE = 0
-        self.Cnd = False
-        
-        if self.icode == I_ALU:
+        action = STAGE_CONTROL_TABLE[self.icode][EXECUTE]
+        if action in (SKIP, E_BRANCH):
+            result = 0
+        elif action == E_CMOV:
+            result = self.valA
+        elif action == E_CONST:
+            result = self.valC
+        elif action == E_ADDR:
+            result = self.valB + self.valC
+        elif action == E_ALU:
             a = self.sign_extend(self.valA)
             b = self.sign_extend(self.valB)
-            if self.ifun == 0:
-                result = b + a
-            elif self.ifun == 1:
-                result = b - a
-            elif self.ifun == 2:
-                result = b & a
-            else:
-                result = b ^ a
-            self.valE = self.uint64(result)
-            signed_result = self.sign_extend(self.valE)
-            # Python 保留完整计算结果，若与截断后的有符号结果不同，就发生了溢出。
-            self.CC.update(ZF=int(self.valE == 0), SF=int(signed_result < 0),
+            result = ALU_FUNCTIONS[self.ifun](b, a)
+            signed_result = self.to_signed64(result)
+            self.CC.update(ZF=int(signed_result == 0), SF=int(signed_result < 0),
                            OF=int(result != signed_result))
-        elif self.icode == I_RRMOVQ:
-            self.valE = self.valA
-        elif self.icode == I_IRMOVQ:
-            self.valE = self.valC
-        elif self.icode in (I_RMMOVQ, I_MRMOVQ):
-            self.valE = self.uint64(self.valB + self.valC)
-        elif self.icode in (I_PUSHQ, I_CALL):
-            self.valE = self.uint64(self.valB - 8)
-        elif self.icode in (I_POPQ, I_RET):
-            self.valE = self.uint64(self.valB + 8)
+        elif action == E_SP_DOWN:
+            result = self.valB - 8
+        elif action == E_SP_UP:
+            result = self.valB + 8
+        # else:
+        #     raise ValueError(f"未知的执行动作：{action}")
 
-        if self.icode in (I_RRMOVQ, I_JMP):
+        self.valE = self.uint64(result)
+        if action in (E_CMOV, E_BRANCH):
             self.Cnd = self.check_cond(self.ifun)
+        else:
+            self.Cnd = False
 
     def memory_stage(self):
         """用 valE 访问有效地址或新栈顶，用 valA 读取旧栈顶。"""
+        action = STAGE_CONTROL_TABLE[self.icode][MEMORY]
         self.valM = 0
-        
-        if self.icode in (I_RMMOVQ, I_PUSHQ):
-            self.write_mem(self.valE, 8, self.valA)
-        elif self.icode == I_CALL:
-            self.write_mem(self.valE, 8, self.valP)
-        elif self.icode == I_MRMOVQ:
-            self.valM = self.read_mem(self.valE, 8)
-        elif self.icode in (I_POPQ, I_RET):
-            self.valM = self.read_mem(self.valA, 8)
+        if action in (M_STORE_A, M_STORE_PC):
+            value = self.valP if action == M_STORE_PC else self.valA
+            self.write_mem(self.valE, 8, value)
+        elif action in (M_LOAD_E, M_LOAD_A):
+            addr = self.valE if action == M_LOAD_E else self.valA
+            self.valM = self.read_mem(addr, 8)
 
     def write_back(self):
         """先写 ALU 结果，再写内存读数，保证 popq %rsp 保留弹出的值。"""
-        dstE = RNONE
-        dstM = RNONE
-        
-        if self.icode in (I_IRMOVQ, I_ALU) or (self.icode == I_RRMOVQ and self.Cnd):
-            dstE = self.rB
-        elif self.icode in (I_PUSHQ, I_POPQ, I_CALL, I_RET):
-            dstE = RSP
-        if self.icode in (I_MRMOVQ, I_POPQ):
-            dstM = self.rA
-
-        if dstE != RNONE:
-            self.REG[dstE] = self.valE
-        if dstM != RNONE:
-            self.REG[dstM] = self.valM
+        action = STAGE_CONTROL_TABLE[self.icode][WRITE_BACK]
+        if action & W_SP:
+            self.REG[RSP] = self.valE
+        elif action == W_RB or (action == W_COND_RB and self.Cnd):
+            self.REG[self.rB] = self.valE
+        if action & W_MEM_RA:
+            self.REG[self.rA] = self.valM
 
     def update_pc(self):
         """根据调用目标、跳转条件或返回地址选择下一条指令。"""
-        if self.icode == I_CALL or (self.icode == I_JMP and self.Cnd):
+        action = STAGE_CONTROL_TABLE[self.icode][PC_UPDATE]
+        if action == P_CALL or (action == P_BRANCH and self.Cnd):
             self.PC = self.valC
-        elif self.icode == I_RET:
+        elif action == P_RETURN:
             self.PC = self.valM
-        else:
+        elif action in (P_NEXT, P_BRANCH):
             self.PC = self.valP
 
     # ---------------- JSON 序列化输出 ----------------
