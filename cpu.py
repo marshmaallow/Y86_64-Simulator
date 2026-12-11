@@ -190,7 +190,7 @@ class Y86Simulator:
         elif action == D_SP_SP:
             srcA, srcB = RSP, RSP
         # else:
-        #     raise ValueError(f"未知的译码动作：{action}")
+        #     raise ValueError(f"Err：{action}")
 
         self.valA = self.REG[srcA]
         self.valB = self.REG[srcB]
@@ -218,7 +218,7 @@ class Y86Simulator:
         elif action == E_SP_UP:
             result = self.valB + 8
         # else:
-        #     raise ValueError(f"未知的执行动作：{action}")
+        #     raise ValueError(f"Err：{action}")
 
         self.valE = self.uint64(result)
         if action in (E_CMOV, E_BRANCH):
